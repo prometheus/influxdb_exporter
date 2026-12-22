@@ -15,10 +15,17 @@ package main
 
 import (
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"regexp"
 	"sort"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
+	"github.com/prometheus/common/promslog"
 )
 
 const (
@@ -81,5 +88,42 @@ func BenchmarkStringJoin(b *testing.B) {
 			parts = append(parts, l, labels[l])
 		}
 		strings.Join(parts, ".")
+	}
+}
+
+func TestInvalidUTF8TagValueDoesNotBreakScrape(t *testing.T) {
+	expiry := 5 * time.Minute
+	oldExpiry := sampleExpiry
+	sampleExpiry = &expiry
+	defer func() { sampleExpiry = oldExpiry }()
+
+	c := &influxDBCollector{
+		samples: map[string]*influxDBSample{},
+		ch:      make(chan *influxDBSample, 2),
+		logger:  promslog.NewNopLogger(),
+	}
+
+	write := httptest.NewRecorder()
+	c.influxDBPost(write, httptest.NewRequest(http.MethodPost, "/write",
+		strings.NewReader("cpu,host=web\xff value=1\nplain value=2")))
+	if write.Code != http.StatusNoContent {
+		t.Fatalf("write returned status %d: %s", write.Code, write.Body.String())
+	}
+	for range 2 {
+		s := <-c.ch
+		c.samples[s.ID] = s
+	}
+
+	reg := prometheus.NewRegistry()
+	reg.MustRegister(c)
+	scrape := httptest.NewRecorder()
+	promhttp.HandlerFor(reg, promhttp.HandlerOpts{}).ServeHTTP(scrape, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	if scrape.Code != http.StatusOK {
+		t.Fatalf("scrape returned status %d: %s", scrape.Code, scrape.Body.String())
+	}
+	for _, want := range []string{"cpu{host=\"web\uFFFD\"} 1", "plain 2"} {
+		if !strings.Contains(scrape.Body.String(), want) {
+			t.Errorf("scrape output is missing %q:\n%s", want, scrape.Body.String())
+		}
 	}
 }

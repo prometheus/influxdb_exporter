@@ -219,7 +219,9 @@ func (c *influxDBCollector) parsePointsToSample(points []models.Point) {
 					continue
 				}
 				ReplaceInvalidChars(&key)
-				sample.Labels[key] = string(v.Value)
+				// Prometheus rejects label values that are not valid UTF-8, and one
+				// such sample fails the whole scrape until it expires.
+				sample.Labels[key] = strings.ToValidUTF8(string(v.Value), "\uFFFD")
 			}
 
 			// Calculate a consistent unique ID for the sample.
